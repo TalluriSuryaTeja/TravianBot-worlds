@@ -13,7 +13,7 @@ on:
         default: ""
   push:
     branches: [main]
-    paths: ["collect.mjs", "lib/**", "test/**", "scripts/**", ".github/workflows/collect.yml"]
+    paths: ["collect.mjs", "lib/**", "test/**", "scripts/**", "import/**", ".github/workflows/collect.yml"]
 
 permissions:
   contents: write   # releases + keepalive commit
@@ -41,8 +41,9 @@ jobs:
       - name: Tests
         run: node test/run-tests.mjs
 
+      # --import: the import/ folder, while it's there (README, "Imported days"); each world once.
       - name: Collect
-        run: node collect.mjs --work work --repo "$GITHUB_REPOSITORY" --restart "$RESTART"
+        run: node collect.mjs --work work --repo "$GITHUB_REPOSITORY" --restart "$RESTART" --import import
         env:
           RESTART: ${{ inputs.restart }}
 

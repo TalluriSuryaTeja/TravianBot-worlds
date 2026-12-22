@@ -31,6 +31,23 @@ The collector sends `User-Agent: TravianBot-worlds/1.0 (daily map archive)`. It 
 | Players' and alliances' population by day, events | the last 30 days (in the state) |
 
 History begins on the first day the collector sees a world: Travian only publishes today's map.
+Some live worlds go back further, with days imported from TravianBot (below).
+
+## Imported days
+
+TravianBot had already kept up to 30 days of the worlds its alliances play on. Those days were added
+once, for worlds that were live at the time, from `import/<host>.json.gz` (`collect.mjs --import`; the
+format is in `lib/importer.mjs`). Each world is imported only once: `importedDays` in the registry marks it.
+The folder can be deleted after the run that imported it.
+
+An imported day is marked `imported: true`. TravianBot kept each player's population, not the map, so:
+
+- `totals` has only `players` and `pop`. TravianBot's last snapshot day also has `villages` and `alliances`.
+- `apop` (alliance population) is only on the snapshot day.
+- `events` are there for the last 14 days TravianBot kept.
+
+The no-growth summary (`players` in the state) carries on from TravianBot's, so "tracked since" goes back
+as far as TravianBot's did.
 
 ## A world's life
 
@@ -53,6 +70,7 @@ empty commit after 45 quiet days.
 ```
 node test/run-tests.mjs                                   # offline, prints N/M passed
 node collect.mjs --work work --only ts1.x1.america.travian.com
+node scripts/check-archive.mjs                            # is the published archive complete?
 ```
 
 `--repo owner/name` makes a local run read the kept files from that repo's releases. Without it, a run
@@ -88,7 +106,8 @@ An entry has only the fields that are known:
 | `start`, `startExact`, `end` | `startExact` false = worked out from the world's age, to the day |
 | `artefactsDate`, `constructionPlansDate`, `wwLevel` | the world's own info wins over the calendar |
 | `playersCount`, `ageInDays`, `mapWidth`, `tribes`, `features`, `allianceUnionMax` | from `/api/v1/info` |
-| `firstDay`, `lastDay`, `days` | archived days |
+| `firstDay`, `lastDay`, `days` | archived days, imported ones included |
+| `importedDays` | how many of them were imported from TravianBot (see "Imported days") |
 | `totals` | the last archived day: `{ players, villages, pop, alliances }` |
 | `endedDay`, `endedReason` | ended worlds |
 
@@ -150,6 +169,9 @@ The meanings match TravianBot's `server/worldEvents.ts`.
 [{ day, totals: { day, players, villages, pop, alliances },
    pop: { <uid>: pop }, apop: { <tag>: pop }, events: [event] }]
 ```
+
+An imported day has `imported: true` and may lack `totals.villages`, `totals.alliances` and `apop`.
+The `totals` lists on Pages and in the state work the same way.
 
 A file may briefly be named `<name>.new`. That's the upload step's safe swap (see `scripts/save-releases.sh`);
 a reader that gets 404 should try that name.

@@ -11,6 +11,8 @@
 //   maps only from --map-dir.
 // --restart host,host: start these worlds' state over (their kept history stays).
 //   Only for a world stuck on "state file missing".
+// --import dir: days TravianBot kept before this archive began, one <host>.json.gz
+//   per world (README.md, "Imported days"). Each world is imported once.
 // Writes work/changed.txt: one line per file the workflow must upload.
 
 import crypto from "node:crypto";
@@ -20,6 +22,7 @@ import { parseArgs } from "node:util";
 import { parseMapSql } from "./lib/mapsql.mjs";
 import { fetchCalendar, fetchInfo, fetchStatus, politeFetch } from "./lib/sources.mjs";
 import { applyInfo, emptyRegistry, mergeDiscovery, recordFailure, recordSuccess } from "./lib/registry.mjs";
+import { importWorld, mergeHistory } from "./lib/importer.mjs";
 import {
   alliancePopulation, applySnapshot, dayNum, dayTotals, diffSnapshots, numDay, pushRecent, snapshotOf, utcDay,
   worldPopulation,
@@ -41,6 +44,7 @@ const { values: opt } = parseArgs({
     "map-dir": { type: "string" },
     offline: { type: "boolean", default: false },
     restart: { type: "string", default: "" },
+    import: { type: "string" },
   },
 });
 if (opt.offline) {
@@ -111,7 +115,8 @@ async function archive(w, rows, hash, size) {
   }
   const prev = readJsonGz(statePath(w.host));
   const snap = snapshotOf(rows);
-  const events = prev && prev.day < today ? diffSnapshots(prev.villages, snap, today) : [];
+  // An imported state may have no villages (TravianBot kept only populations that day): nothing to compare.
+  const events = prev && prev.day < today && Object.keys(prev.villages).length ? diffSnapshots(prev.villages, snap, today) : [];
   const pop = worldPopulation(rows);
   const apop = alliancePopulation(rows);
   const totals = { day: today, ...dayTotals(rows) };
@@ -139,6 +144,60 @@ async function archive(w, rows, hash, size) {
   const { day: _d, ...counts } = totals;
   recordSuccess(w, today, { hash, size, totals: counts });
   return `${rows.length} villages, ${events.length} events, state ${kb(stateBytes)}, ${month} ${kb(histBytes)}`;
+}
+
+/**
+ * The days TravianBot kept before this archive began, into the history and the
+ * state. Live worlds only, once each: `importedDays` in the registry marks it
+ * done, so a run with the same files again changes nothing. Returns log lines.
+ */
+async function importDays(reg, dir) {
+  const lines = [];
+  for (const file of fs.readdirSync(dir).filter((f) => f.endsWith(".json.gz")).sort()) {
+    const imp = readJsonGz(path.join(dir, file));
+    const host = String(imp.host || "").toLowerCase();
+    const w = reg.worlds[host];
+    if (!host || (w && w.importedDays !== undefined)) continue;
+    // Only worlds still running: an ended (or unknown) world's old days aren't wanted.
+    if (!w || w.status === "ended") {
+      lines.push(`  ${host}: import skipped, not a live world`);
+      continue;
+    }
+    if (w.lastDay && !(await ensureFile(statePath(host), STATE_TAG))) {
+      lines.push(`  ${host}: import skipped, state file missing`);
+      continue;
+    }
+    const state = w.lastDay ? readJsonGz(statePath(host)) : null;
+    // An archived world takes the days before its first; one not archived yet, the days before today (today is its map's).
+    const r = importWorld({ state, before: state ? w.firstDay : today, imp, keepDays: RECENT_DAYS });
+    w.importedDays = r ? r.entries.length : 0;
+    if (!r) {
+      lines.push(`  ${host}: nothing to import`);
+      continue;
+    }
+    const months = new Map();
+    for (const e of r.entries) months.set(e.day.slice(0, 7), [...(months.get(e.day.slice(0, 7)) || []), e]);
+    if (r.fill && !months.has(r.fill.day.slice(0, 7))) months.set(r.fill.day.slice(0, 7), []);
+    for (const [m, entries] of months) {
+      const file = historyPath(m, host);
+      await ensureFile(file, historyTag(m));
+      writeJsonGz(file, mergeHistory(readJsonGz(file), entries, r.fill));
+      markChanged(historyTag(m), file);
+    }
+    writeJsonGz(statePath(host), r.state);
+    markChanged(STATE_TAG, statePath(host));
+    if (r.entries.length) {
+      w.firstDay = w.firstDay && w.firstDay < r.entries[0].day ? w.firstDay : r.entries[0].day;
+      w.days = (w.days || 0) + r.entries.length;
+    }
+    if (!w.lastDay) {
+      const { day, ...counts } = r.entries[r.entries.length - 1].totals;
+      w.lastDay = day;
+      w.totals = counts;
+    }
+    lines.push(`  ${host}: imported ${r.entries.length} days (${w.firstDay}..), first-day events ${r.fill ? "filled" : "-"}`);
+  }
+  return lines;
 }
 
 const kb = (n) => `${Math.round(n / 1024)} KB`;
@@ -196,6 +255,11 @@ async function main() {
   } else if (only) {
     // Trying out given worlds without the lists: add them as live.
     mergeDiscovery(reg, [...only].map((host) => ({ host, name: host })), null, today, nowSec);
+  }
+
+  // Before today's maps, so today's day goes on top of the imported ones.
+  if (opt.import && fs.existsSync(opt.import)) {
+    for (const line of await importDays(reg, path.resolve(opt.import))) console.log(line);
   }
 
   const todo = Object.values(reg.worlds).filter((w) => w.status !== "ended" && (!only || only.has(w.host)));

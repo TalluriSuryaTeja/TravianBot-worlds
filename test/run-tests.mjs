@@ -11,7 +11,8 @@ import {
   applySnapshot, dayTotals, diffSnapshots, movers, pushRecent, recentDay, snapshotOf, topLists, worldPopulation,
 } from "../lib/history.mjs";
 import { applyInfo, emptyRegistry, mergeDiscovery, recordFailure, recordSuccess } from "../lib/registry.mjs";
-import { readJson, readJsonGz } from "../lib/files.mjs";
+import { readJson, readJsonGz, writeJsonGz } from "../lib/files.mjs";
+import { importWorld, importedEntries, mergeHistory } from "../lib/importer.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 let passed = 0;
@@ -160,6 +161,60 @@ check("info: dates win over the calendar's; age gives the start when the calenda
   assert.equal(exact.start, 5);
 });
 
+// --- imported days (TravianBot's own history) ---
+const dn = (day) => Math.round(Date.parse(day + "T00:00:00Z") / 86_400_000);
+const newEvent = { type: "new", day: "2026-12-21", x: 1, y: 1, village: "V", player: "Bob", population: 5 };
+const goneEvent = { type: "destroyed", day: "2026-12-22", x: 2, y: 2, village: "W", player: "Bob", population: 3 };
+const imp = {
+  version: 1, source: "TravianBot", host: "ts9.x3.test.travian.com",
+  pop: [
+    { day: "2026-12-20", pop: { 1: 900, 11: 100, 12: 50 } },
+    { day: "2026-12-21", pop: { 11: 130, 12: 50 } },
+    { day: "2026-12-22", pop: { 11: 130 } },
+  ],
+  events: [{ day: "2026-12-21", events: [newEvent] }, { day: "2026-12-22", events: [goneEvent] }],
+  villages: { day: "2026-12-22", data: { 1: [0, 0, 11, "Ann", "Home", 130, "AAA"] } },
+  players: { day: "2026-12-21", players: { 11: [dn("2026-12-01"), dn("2026-12-01"), 90, 130], 12: [dn("2026-12-05"), dn("2026-12-01"), 50, 50] } },
+};
+check("import: days before the archive, totals without Natars, alliances only with the snapshot", () => {
+  const entries = importedEntries(imp, "2026-12-22");
+  assert.deepEqual(entries.map((e) => e.day), ["2026-12-20", "2026-12-21"]);
+  assert.deepEqual(entries[0].totals, { day: "2026-12-20", players: 2, pop: 150 });
+  assert.ok(entries.every((e) => e.imported && !e.apop));
+  assert.deepEqual(entries[1].events, [newEvent]);
+  const all = importedEntries(imp, null);
+  assert.deepEqual(all[2].totals, { day: "2026-12-22", players: 1, villages: 1, pop: 130, alliances: 1 });
+  assert.deepEqual(all[2].apop, { AAA: 130 });
+  const hist = mergeHistory([{ day: "2026-12-22", totals: {}, pop: { 11: 131 }, events: [] }], all, { day: "2026-12-22", events: [goneEvent] });
+  assert.deepEqual(hist.map((d) => [d.day, !!d.imported]), [["2026-12-20", true], ["2026-12-21", true], ["2026-12-22", false]]);
+  assert.equal(hist[2].pop[11], 131, "the archive's own day wins");
+  assert.deepEqual(hist[2].events, [goneEvent], "its empty first-day events are filled");
+});
+check("import: the state gets the days, events and TravianBot's no-growth summary carried on", () => {
+  const archived = {
+    version: 1, host: imp.host, day: "2026-12-22", villages: imp.villages.data,
+    players: { 11: [dn("2026-12-22"), dn("2026-12-22"), 131, 131] },
+    totals: [{ day: "2026-12-22", players: 1, villages: 1, pop: 131, alliances: 1 }],
+    recent: pushRecent(null, "2026-12-22", { 11: 131 }, 30), apop: [{ day: "2026-12-22", pop: { AAA: 131 } }], events: [],
+  };
+  const r = importWorld({ state: archived, before: "2026-12-22", imp, keepDays: 30 });
+  assert.deepEqual(r.state.totals.map((t) => t.day), ["2026-12-20", "2026-12-21", "2026-12-22"]);
+  assert.deepEqual(r.state.recent.days, ["2026-12-20", "2026-12-21", "2026-12-22"]);
+  assert.deepEqual(r.state.events.map((d) => d.day), ["2026-12-21", "2026-12-22"]);
+  assert.deepEqual(r.state.players[11], [dn("2026-12-22"), dn("2026-12-01"), 90, 131], "tracked since TravianBot began; the rise on the 22nd restarts the streak");
+  assert.equal(r.state.players[12], undefined, "gone on the archive's day");
+  assert.equal(archived.totals.length, 1, "the given state isn't changed");
+  assert.equal(importWorld({ state: archived, before: "2026-12-20", imp: { ...imp, events: [] }, keepDays: 30 }), null);
+  const dayBefore = { ...imp, events: [], villages: { day: "2026-12-21", data: { 1: [0, 0, 12, "Bob", "Home", 120, "BBB"] } } };
+  const diffed = importWorld({ state: archived, before: "2026-12-22", imp: dayBefore, keepDays: 30 });
+  assert.deepEqual(diffed.fill.events.map((e) => [e.type, e.day, e.from]), [["conquered", "2026-12-22", "Bob"]], "TravianBot's snapshot the day before against the archive's first map");
+  assert.equal(importWorld({ state: { ...archived, day: "2026-12-23" }, before: "2026-12-22", imp: dayBefore, keepDays: 30 }).fill, null, "not once the state has moved on");
+  const fresh = importWorld({ state: null, before: null, imp, keepDays: 30 }).state;
+  assert.equal(fresh.day, "2026-12-22");
+  assert.equal(Object.keys(fresh.villages).length, 1, "the snapshot's day keeps its villages");
+  assert.deepEqual(fresh.players[11], [dn("2026-12-01"), dn("2026-12-01"), 90, 130]);
+});
+
 // --- the whole collector, two days, offline ---
 check("collector: two days of made-up maps give state, history, events and the site", () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "worlds-test-"));
@@ -202,6 +257,40 @@ check("collector: two days of made-up maps give state, history, events and the s
     assert.match(run("2026-12-24T17:00:00Z", "--restart", host), /1 archived/);
     assert.deepEqual(readJsonGz(path.join(work, "history", "2026-12", `${host}.json.gz`)).map((d) => d.day), ["2026-12-22", "2026-12-23", "2026-12-24"]);
     assert.equal(readJsonGz(path.join(work, "state", `${host}.state.json.gz`)).totals.length, 1);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+check("collector --import: live worlds only, once each, before today's map", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "worlds-import-"));
+  const maps = path.join(tmp, "maps");
+  const dir = path.join(tmp, "import");
+  const work = path.join(tmp, "work");
+  const host = imp.host;
+  const gone = "ts8.x3.test.travian.com";
+  fs.mkdirSync(maps);
+  const run = (now) =>
+    execFileSync(process.execPath, [path.join(here, "..", "collect.mjs"), "--work", work, "--offline", "--only", host, "--map-dir", maps, "--import", dir, "--now", now], { encoding: "utf8" });
+  try {
+    writeJsonGz(path.join(dir, `${host}.json.gz`), imp);
+    writeJsonGz(path.join(dir, `${gone}.json.gz`), { ...imp, host: gone });
+    fs.writeFileSync(path.join(maps, `${host}.sql`), sql([row(1, 0, 0, 11, "Ann", "Home", 140, "AAA")]));
+    const out = run("2026-12-22T05:00:00Z");
+    assert.match(out, new RegExp(`${host.replace(/\./g, "\\.")}: imported 2 days`));
+    assert.match(out, /1 archived/);
+    assert.match(out, /ts8\.x3\.test\.travian\.com: import skipped, not a live world/);
+    const hist = readJsonGz(path.join(work, "history", "2026-12", `${host}.json.gz`));
+    assert.deepEqual(hist.map((d) => [d.day, !!d.imported]), [["2026-12-20", true], ["2026-12-21", true], ["2026-12-22", false]]);
+    const state = readJsonGz(path.join(work, "state", `${host}.state.json.gz`));
+    assert.deepEqual(state.events.map((d) => d.day), ["2026-12-21"], "the imported day had no villages to compare today's map with");
+    assert.deepEqual(state.players[11], [dn("2026-12-22"), dn("2026-12-01"), 90, 140]);
+    const reg = readJson(path.join(work, "state", "worlds.json")).worlds;
+    assert.deepEqual([reg[host].firstDay, reg[host].days, reg[host].importedDays, reg[host].status], ["2026-12-20", 3, 2, "live"]);
+    assert.equal(reg[gone], undefined, "a world the archive doesn't list isn't added");
+    assert.ok(readJson(path.join(work, "site", "worlds.json")).worlds.some((w) => w.host === host && w.importedDays === 2));
+    assert.doesNotMatch(run("2026-12-22T17:00:00Z"), /imported \d/, "a second run imports nothing");
+    assert.equal(readJsonGz(path.join(work, "history", "2026-12", `${host}.json.gz`)).length, 3);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
