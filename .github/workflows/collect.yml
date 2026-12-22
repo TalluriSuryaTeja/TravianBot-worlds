@@ -1,0 +1,63 @@
+name: collect
+
+# Twice a day: Travian redoes map.sql once a day, at a different hour per world.
+# A world already archived today is skipped, so the second run only catches late maps.
+on:
+  schedule:
+    - cron: "30 4,16 * * *"
+  workflow_dispatch:
+    inputs:
+      restart:
+        description: "Worlds stuck on 'state file missing' to start over (host,host). Leave empty normally."
+        required: false
+        default: ""
+  push:
+    branches: [main]
+    paths: ["collect.mjs", "lib/**", "test/**", "scripts/**", ".github/workflows/collect.yml"]
+
+permissions:
+  contents: write   # releases + keepalive commit
+  pages: write
+  id-token: write
+
+concurrency:
+  group: collect
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Tests
+        run: node test/run-tests.mjs
+
+      - name: Collect
+        run: node collect.mjs --work work --repo "$GITHUB_REPOSITORY" --restart "$RESTART"
+        env:
+          RESTART: ${{ inputs.restart }}
+
+      - name: Save to releases
+        run: bash scripts/save-releases.sh work
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: work/site
+
+      - id: deploy
+        uses: actions/deploy-pages@v4
+
+      - name: Keepalive
+        if: ${{ !cancelled() }}
+        run: bash scripts/keepalive.sh
