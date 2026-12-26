@@ -30,7 +30,7 @@ jobs:
     timeout-minutes: 60
     environment:
       name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+      url: ${{ steps.deploy.outputs.page_url || steps.deploy-again.outputs.page_url }}
     steps:
       - uses: actions/checkout@v7
 
@@ -56,7 +56,19 @@ jobs:
         with:
           path: work/site
 
+      # GitHub sometimes can't find the artifact it was just given ("No artifacts named
+      # github-pages", 2026-12-23 and -24; the data was already in the releases).
+      # Try once more a minute later; a second failure still fails the run.
       - id: deploy
+        uses: actions/deploy-pages@v5
+        continue-on-error: true
+
+      - name: Wait before deploying again
+        if: ${{ steps.deploy.outcome == 'failure' }}
+        run: sleep 60
+
+      - id: deploy-again
+        if: ${{ steps.deploy.outcome == 'failure' }}
         uses: actions/deploy-pages@v5
 
       - name: Keepalive
